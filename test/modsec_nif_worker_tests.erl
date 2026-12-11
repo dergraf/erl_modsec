@@ -6,7 +6,8 @@ check_test_() ->
     [
         fun check_request/0,
         fun check_response/0,
-        {timeout, 60, fun waiting_checks_run_in_arrival_order/0}
+        {timeout, 60, fun waiting_checks_run_in_arrival_order/0},
+        {timeout, 60, fun small_bodies_run_before_a_waiting_large_one/0}
     ].
 
 check_request() ->
@@ -76,12 +77,34 @@ check_response() ->
     ).
 
 waiting_checks_run_in_arrival_order() ->
+    ?assertEqual(
+        [blocker, first, second, third],
+        run_while_blocked([{first, small()}, {second, small()}, {third, small()}])
+    ).
+
+small_bodies_run_before_a_waiting_large_one() ->
+    ?assertEqual(
+        [blocker, s1, s2, large],
+        run_while_blocked([{large, large()}, {s1, small()}, {s2, small()}])
+    ),
+    ?assertEqual(
+        [blocker, s1, s2, s3, s4, large, s5],
+        run_while_blocked([{large, large()} | [{S, small()} || S <- [s1, s2, s3, s4, s5]]])
+    ).
+
+small() -> <<"\"foobar\"">>.
+
+large() -> <<"\"", (binary:copy(<<"a">>, 16384))/binary, "\"">>.
+
+%% Starts a long check on a worker with one slot, then the given checks while it runs,
+%% and returns the order in which all of them finished.
+run_while_blocked(Checks) ->
     {ok, Pid} = modsec_nif_worker:start_link(<<"./test/**/*.conf">>, 1),
     Self = self(),
     Blocker = iolist_to_binary(
         ["[", lists:join(",", [["\"", integer_to_list(N), "\""] || N <- lists:seq(1, 20000)]), "]"]
     ),
-    Check = fun(Tag, Body) ->
+    Check = fun({Tag, Body}) ->
         spawn_link(fun() ->
             {ok, _} = modsec_nif_worker:check_request(
                 Pid,
@@ -98,6 +121,5 @@ waiting_checks_run_in_arrival_order() ->
         end),
         timer:sleep(50)
     end,
-    Check(blocker, Blocker),
-    [Check(Tag, <<"\"foobar\"">>) || Tag <- [first, second, third]],
-    ?assertEqual([blocker, first, second, third], [receive {done, Tag} -> Tag end || _ <- lists:seq(1, 4)]).
+    lists:foreach(Check, [{blocker, Blocker} | Checks]),
+    [receive {done, Tag} -> Tag end || _ <- [blocker | Checks]].

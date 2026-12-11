@@ -14,8 +14,13 @@
     handle_info/2
 ]).
 
+-define(SMALL_BODY_BYTES, 16384).
+-define(MAX_SMALL_IN_A_ROW, 4).
+
 -record(state, {
-    waiting = queue:new(),
+    small = queue:new(),
+    large = queue:new(),
+    small_in_a_row = 0,
     running = maps:new(),
     num_workers,
     context
@@ -59,8 +64,8 @@ init([ConfDirectoryPattern, NumWorkers]) ->
 
 terminate(shutdown, _) -> ok.
 
-handle_call(Check, From, #state{waiting = Waiting} = State) ->
-    {noreply, run(State#state{waiting = queue:in({Check, From}, Waiting)})}.
+handle_call(Check, From, State) ->
+    {noreply, run(enqueue({Check, From}, State))}.
 handle_cast(Msg, _) -> exit({unknown_cast, Msg}).
 handle_info({'DOWN', MRef, _, _, _}, #state{running = Running0} = State) ->
     Running1 = maps:remove(MRef, Running0),
@@ -69,21 +74,44 @@ handle_info(Msg, _) ->
     exit({unknown_info, Msg}).
 code_change(_OldVsn, State, _Extra) -> {ok, State}.
 
+enqueue({Check, _From} = Waiting, #state{small = Small, large = Large} = State) ->
+    case byte_size(element(tuple_size(Check), Check)) < ?SMALL_BODY_BYTES of
+        true -> State#state{small = queue:in(Waiting, Small)};
+        false -> State#state{large = queue:in(Waiting, Large)}
+    end.
+
+%% Small bodies go first, but a waiting large body runs after at most
+%% ?MAX_SMALL_IN_A_ROW small ones.
+next_waiting(#state{small = Small0, large = Large0, small_in_a_row = InARow} = State) ->
+    LargeWaiting = not queue:is_empty(Large0),
+    case queue:out(Small0) of
+        {{value, Waiting}, Small1} when not LargeWaiting ->
+            {Waiting, State#state{small = Small1, small_in_a_row = 0}};
+        {{value, Waiting}, Small1} when InARow < ?MAX_SMALL_IN_A_ROW ->
+            {Waiting, State#state{small = Small1, small_in_a_row = InARow + 1}};
+        _ ->
+            case queue:out(Large0) of
+                {{value, Waiting}, Large1} ->
+                    {Waiting, State#state{large = Large1, small_in_a_row = 0}};
+                {empty, _} ->
+                    empty
+            end
+    end.
+
 run(
     #state{
-        waiting = Waiting0,
         num_workers = NumWorkers,
         running = Running0,
         context = Ctx
-    } = State
+    } = State0
 ) when map_size(Running0) < NumWorkers ->
-    case queue:out(Waiting0) of
-        {{value, {Check, From}}, Waiting1} ->
+    case next_waiting(State0) of
+        {{Check, From}, State1} ->
             {RunPid, RunRef} = run_check(Check, From, Ctx),
             Running1 = maps:put(RunRef, RunPid, Running0),
-            run(State#state{waiting = Waiting1, running = Running1});
-        {empty, _} ->
-            State
+            run(State1#state{running = Running1});
+        empty ->
+            State0
     end;
 run(State) ->
     State.
