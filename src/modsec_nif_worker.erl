@@ -15,7 +15,7 @@
 ]).
 
 -record(state, {
-    waiting = [],
+    waiting = queue:new(),
     running = maps:new(),
     num_workers,
     context
@@ -60,7 +60,7 @@ init([ConfDirectoryPattern, NumWorkers]) ->
 terminate(shutdown, _) -> ok.
 
 handle_call(Check, From, #state{waiting = Waiting} = State) ->
-    {noreply, run(State#state{waiting = [{Check, From} | Waiting]})}.
+    {noreply, run(State#state{waiting = queue:in({Check, From}, Waiting)})}.
 handle_cast(Msg, _) -> exit({unknown_cast, Msg}).
 handle_info({'DOWN', MRef, _, _, _}, #state{running = Running0} = State) ->
     Running1 = maps:remove(MRef, Running0),
@@ -71,15 +71,20 @@ code_change(_OldVsn, State, _Extra) -> {ok, State}.
 
 run(
     #state{
-        waiting = [{Check, From} | Waiting],
+        waiting = Waiting0,
         num_workers = NumWorkers,
         running = Running0,
         context = Ctx
     } = State
 ) when map_size(Running0) < NumWorkers ->
-    {RunPid, RunRef} = run_check(Check, From, Ctx),
-    Running1 = maps:put(RunRef, RunPid, Running0),
-    run(State#state{waiting = Waiting, running = Running1});
+    case queue:out(Waiting0) of
+        {{value, {Check, From}}, Waiting1} ->
+            {RunPid, RunRef} = run_check(Check, From, Ctx),
+            Running1 = maps:put(RunRef, RunPid, Running0),
+            run(State#state{waiting = Waiting1, running = Running1});
+        {empty, _} ->
+            State
+    end;
 run(State) ->
     State.
 

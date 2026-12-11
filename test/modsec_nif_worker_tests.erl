@@ -5,7 +5,8 @@
 check_test_() ->
     [
         fun check_request/0,
-        fun check_response/0
+        fun check_response/0,
+        {timeout, 60, fun waiting_checks_run_in_arrival_order/0}
     ].
 
 check_request() ->
@@ -73,3 +74,30 @@ check_response() ->
             <<"{\"foo\":\"artist=0+div+1+union%23foo*%2F*bar%0D%0Aselect%23foo%0D%0A1%2C2%2Ccurrent_user\"}">>
         )
     ).
+
+waiting_checks_run_in_arrival_order() ->
+    {ok, Pid} = modsec_nif_worker:start_link(<<"./test/**/*.conf">>, 1),
+    Self = self(),
+    Blocker = iolist_to_binary(
+        ["[", lists:join(",", [["\"", integer_to_list(N), "\""] || N <- lists:seq(1, 20000)]), "]"]
+    ),
+    Check = fun(Tag, Body) ->
+        spawn_link(fun() ->
+            {ok, _} = modsec_nif_worker:check_request(
+                Pid,
+                <<"POST">>,
+                <<"/foo/bar">>,
+                [
+                    {<<"Content-Type">>, <<"application/json">>},
+                    {<<"Content-Length">>, integer_to_binary(byte_size(Body))},
+                    {<<"Host">>, <<"localhost">>}
+                ],
+                Body
+            ),
+            Self ! {done, Tag}
+        end),
+        timer:sleep(50)
+    end,
+    Check(blocker, Blocker),
+    [Check(Tag, <<"\"foobar\"">>) || Tag <- [first, second, third]],
+    ?assertEqual([blocker, first, second, third], [receive {done, Tag} -> Tag end || _ <- lists:seq(1, 4)]).
