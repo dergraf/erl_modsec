@@ -7,34 +7,7 @@
 #include "modsec_nif.h"
 
 // to supress no previous prototype warnings
-void free_task(task_t *);
-task_t *alloc_init_task(ErlNifEnv *, ModSecurity *, RulesSet *);
 void msc_logdata(void *, const void *);
-
-void free_task(task_t *task)
-{
-    if (task->env != NULL)
-        enif_free_env(task->env);
-    enif_free(task);
-}
-
-task_t *alloc_init_task(ErlNifEnv *env, ModSecurity *modsec, RulesSet *rules)
-{
-    task_t *task = enif_alloc(sizeof(task_t));
-    if (task == NULL)
-        return NULL;
-    memset(task, 0, sizeof(task_t));
-    task->env = env;
-    task->modsec = modsec;
-    task->rules = rules;
-    task->logs = enif_make_list(task->env, 0);
-    if (task->env == NULL)
-    {
-        free_task(task);
-        return NULL;
-    }
-    return task;
-}
 
 void msc_logdata(void *cb_data, const void *data)
 {
@@ -67,10 +40,10 @@ static int process_intervention(task_t *task, Transaction *transaction, char *lo
     else
     {
         msc_logdata((void *)task, intervention.log);
-        // FIXME This may cause segfault or even worse memory corruptions
-        // since intervention.log allocation didn't happen in this scope!
+        // libmodsecurity strdup()s log and url for the caller
         free(intervention.log);
     }
+    free(intervention.url);
 
     return 1;
 }
@@ -83,15 +56,16 @@ static ERL_NIF_TERM check_request(ErlNifEnv *env, ModSecurity *modsec, RulesSet 
     ErlNifBinary header_name, header_value;
     int tuple_arity = 2;
 
-    task_t *task = alloc_init_task(env, modsec, rules);
+    task_t task = {.env = env, .modsec = modsec, .rules = rules, .logs = enif_make_list(env, 0)};
 
-    transaction = msc_new_transaction(modsec, rules, (void *)task);
+    transaction = msc_new_transaction(modsec, rules, (void *)&task);
     while (enif_get_list_cell(env, headers, &head, (ERL_NIF_TERM *)&headers))
     {
         if (!enif_get_tuple(env, head, &tuple_arity, (const ERL_NIF_TERM **)&tuple) ||
             !enif_inspect_binary(env, tuple[0], &header_name) ||
             !enif_inspect_binary(env, tuple[1], &header_value))
         {
+            msc_transaction_cleanup(transaction);
             return enif_make_tuple2(
                 env,
                 enif_make_atom(env, "error"),
@@ -103,13 +77,13 @@ static ERL_NIF_TERM check_request(ErlNifEnv *env, ModSecurity *modsec, RulesSet 
     }
     msc_append_request_body(transaction, (unsigned char *)body.data, body.size);
     msc_process_connection(transaction, "127.0.0.1", 80, "127.0.0.1", 80);
-    int i1 = process_intervention(task, transaction, "process connection %i\n");
+    int i1 = process_intervention(&task, transaction, "process connection %i\n");
     msc_process_uri(transaction, (const char *)uri.data, (const char *)method.data, "1.1");
-    int i2 = process_intervention(task, transaction, "process uri %i\n");
+    int i2 = process_intervention(&task, transaction, "process uri %i\n");
     msc_process_request_headers(transaction);
-    int i3 = process_intervention(task, transaction, "process request headers %i\n");
+    int i3 = process_intervention(&task, transaction, "process request headers %i\n");
     msc_process_request_body(transaction);
-    int i4 = process_intervention(task, transaction, "process request body %i\n");
+    int i4 = process_intervention(&task, transaction, "process request body %i\n");
     msc_process_logging(transaction);
     msc_transaction_cleanup(transaction);
 
@@ -118,14 +92,14 @@ static ERL_NIF_TERM check_request(ErlNifEnv *env, ModSecurity *modsec, RulesSet 
         return enif_make_tuple2(
             env,
             enif_make_atom(env, "error"),
-            task->logs);
+            task.logs);
     }
     else
     {
         return enif_make_tuple2(
             env,
             enif_make_atom(env, "ok"),
-            task->logs);
+            task.logs);
     }
 }
 
@@ -136,15 +110,16 @@ static ERL_NIF_TERM check_response(ErlNifEnv *env, ModSecurity *modsec, RulesSet
     ERL_NIF_TERM *tuple;
     ErlNifBinary header_name, header_value;
     int tuple_arity = 2;
-    task_t *task = alloc_init_task(env, modsec, rules);
+    task_t task = {.env = env, .modsec = modsec, .rules = rules, .logs = enif_make_list(env, 0)};
 
-    transaction = msc_new_transaction(modsec, rules, (void *)task);
+    transaction = msc_new_transaction(modsec, rules, (void *)&task);
     while (enif_get_list_cell(env, headers, &head, (ERL_NIF_TERM *)&headers))
     {
         if (!enif_get_tuple(env, head, &tuple_arity, (const ERL_NIF_TERM **)&tuple) ||
             !enif_inspect_binary(env, tuple[0], &header_name) ||
             !enif_inspect_binary(env, tuple[1], &header_value))
         {
+            msc_transaction_cleanup(transaction);
             return enif_make_tuple2(
                 env,
                 enif_make_atom(env, "error"),
@@ -157,9 +132,9 @@ static ERL_NIF_TERM check_response(ErlNifEnv *env, ModSecurity *modsec, RulesSet
     }
     msc_append_response_body(transaction, (unsigned char *)body.data, body.size);
     msc_process_response_headers(transaction, 200, "HTTP 2.0");
-    int i1 = process_intervention(task, transaction, "response headers %i\n");
+    int i1 = process_intervention(&task, transaction, "response headers %i\n");
     msc_process_response_body(transaction);
-    int i2 = process_intervention(task, transaction, "response body %i\n");
+    int i2 = process_intervention(&task, transaction, "response body %i\n");
     msc_process_logging(transaction);
     msc_transaction_cleanup(transaction);
 
@@ -168,14 +143,14 @@ static ERL_NIF_TERM check_response(ErlNifEnv *env, ModSecurity *modsec, RulesSet
         return enif_make_tuple2(
             env,
             enif_make_atom(env, "error"),
-            task->logs);
+            task.logs);
     }
     else
     {
         return enif_make_tuple2(
             env,
             enif_make_atom(env, "ok"),
-            task->logs);
+            task.logs);
     }
 }
 
